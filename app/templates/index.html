@@ -49,6 +49,55 @@
 <main>
   <div id="printerCards" style="display:contents"></div>
 
+  <div class="card span2" style="border-top:3px solid var(--green)">
+    <h2>暂存试投（不耗纸验证新队列能接单）
+      <small>从完整 DNS-SD 记录链选定样机 → HTTP 投递带编号暂存作业 → 受理后自动撤销</small>
+    </h2>
+    <p class="muted" style="margin:4px 0 8px;font-size:12.5px">
+      两台本地样机始终 <b>不出纸</b>，可配置受理延迟；同一编号重试只对应一份作业；
+      公告换址后仍到<b>原样机</b>查询/撤销；取消早于受理时，只有样机确认该作业此后也不会留在队列里，才显示「清理完成」。
+    </p>
+
+    <h3 style="margin:6px 0;font-size:13px">① 公告两台本地暂存样机（各自一条完整 PTR/SRV/TXT/A 链）</h3>
+    <div class="btns">
+      <button class="primary" onclick="announceLocal('netA')">公告 netA 本地样机</button>
+      <button class="primary" onclick="announceLocal('netB')">公告 netB 本地样机</button>
+      <button onclick="announceLocalAll()">一键公告两台样机</button>
+    </div>
+    <div id="printerMeta" class="muted" style="margin-top:6px;font-size:12.5px"></div>
+
+    <h3 style="margin:12px 0 6px;font-size:13px">② 从已公布的完整链中选定样机并投递带编号作业</h3>
+    <div class="row" style="grid-template-columns:1fr 1fr 1fr 1fr">
+      <div>
+        <label>样机（网段 / 实例，仅列完整链）</label>
+        <select id="stTarget"></select>
+      </div>
+      <div><label>作业编号（幂等键）</label><input id="stJobId" value="JOB-0001"></div>
+      <div><label>文档标识</label><input id="stDoc" value="trial-page.pdf"></div>
+      <div style="display:flex;align-items:end">
+        <button class="primary" style="width:100%" onclick="stSubmit()">投递暂存作业</button>
+      </div>
+    </div>
+    <div class="btns">
+      <button onclick="stSubmit(true)">同编号重试（应仍是同一份）</button>
+      <button class="danger" onclick="stCancelSelected()">取消等待中的作业</button>
+      <button class="danger" onclick="stReset()">清空暂存作业与样机队列</button>
+    </div>
+
+    <h3 style="margin:12px 0 6px;font-size:13px">③ 受理延迟（秒；调大后可在等待期间取消）与换址演示</h3>
+    <div class="row" style="grid-template-columns:1fr 1fr 1fr 1fr">
+      <div><label>netA 受理延迟</label><input id="delay-netA" type="number" step="0.5" min="0" value="3"></div>
+      <div><label>netB 受理延迟</label><input id="delay-netB" type="number" step="0.5" min="0" value="6"></div>
+      <div style="display:flex;align-items:end"><button style="width:100%" onclick="setDelays()">应用延迟</button></div>
+      <div style="display:flex;align-items:end">
+        <button class="danger" style="width:100%" onclick="stSwitchTarget()">对所选样机做 SRV 换址（演示仍找原样机）</button>
+      </div>
+    </div>
+
+    <h3 style="margin:12px 0 6px;font-size:13px">暂存作业与样机队列（每 1.5 秒刷新）</h3>
+    <div id="stagingView" class="muted">加载中…</div>
+  </div>
+
   <div class="card span2">
     <h2>发起 DNS 查询 <small>直接向网关 UDP 端口发请求，展示真实应答报文</small></h2>
     <div class="row">
@@ -257,6 +306,163 @@ async function refresh() {
 }
 setInterval(refresh, 2000);
 refresh();
+
+// ---------------- Staging trial submission ----------------
+const PRINTERS = {{ printers|tojson }};
+
+function stTargetsFromState(s) {
+  // Only instances whose whole DNS-SD chain is complete are selectable.
+  const out = [];
+  for (const seg of SEGMENTS) {
+    for (const inst of (s.store.segments[seg]?.ready_instances || [])) {
+      out.push({seg, inst});
+    }
+  }
+  return out;
+}
+function selectedTarget() {
+  const sel = document.getElementById('stTarget');
+  if (!sel.value) return null;
+  const [seg, ...rest] = sel.value.split('::');
+  return {seg, inst: rest.join('::')};
+}
+async function announceLocal(seg) {
+  const c = cfg(seg);
+  try {
+    const r = await post('/api/staging/announce-local',
+      {segment: seg, instance: c.instance, host: c.host, ttl: c.ttl, txt: c.txt});
+    toast(`${seg} 已分 ${r.packets} 个 UDP 包公告完整链，SRV 指向本地样机 ${r.endpoint}`);
+    refresh();
+  } catch(e) { toast(e.message, true); }
+}
+async function announceLocalAll() {
+  for (const seg of SEGMENTS) await announceLocal(seg);
+}
+async function stSubmit(isRetry=false) {
+  const t = selectedTarget();
+  if (!t) { toast('请先公告完整记录链并选定样机', true); return; }
+  const jobId = document.getElementById('stJobId').value.trim();
+  const doc = document.getElementById('stDoc').value.trim();
+  try {
+    const r = await post('/api/staging/jobs',
+      {segment: t.seg, instance: t.inst, job_id: jobId, document: doc});
+    toast(r.duplicate ? `编号 ${jobId} 重试：仍对应同一份作业（未产生第二份）`
+                      : `编号 ${jobId} 已投递到 ${t.seg} 样机：${r.detail}`);
+    refreshStaging();
+  } catch(e) { toast(e.message, true); }
+}
+async function stCancelSelected() {
+  const jobId = document.getElementById('stJobId').value.trim();
+  try {
+    const r = await post(`/api/staging/jobs/${encodeURIComponent(jobId)}/cancel`, {});
+    toast(r.detail || '已发送取消请求');
+    refreshStaging();
+  } catch(e) { toast(e.message, true); }
+}
+async function stSwitchTarget() {
+  const t = selectedTarget();
+  if (!t) { toast('请先选定样机', true); return; }
+  const c = cfg(t.seg);
+  // Repoint SRV at a new host whose A resolves to a dead local port, then
+  // supply the A record so the chain is complete again at the new address.
+  const newHost = c.newHost, newIp = '127.0.0.1';
+  const deadPort = 9;  // discard port: the new "queue" cannot accept jobs
+  try {
+    await post('/api/announce', {segment: t.seg, records:[
+      {rtype:'SRV', name:t.inst, ttl:c.ttl, srv:{priority:0,weight:0,port:deadPort,target:newHost}}]});
+    await post('/api/announce', {segment: t.seg, records:[
+      {rtype:'A', name:newHost, ttl:c.ttl, ip:newIp}]});
+    toast(`${t.seg} 已换址到 ${newHost}:${deadPort}；既有作业仍钉在原样机端点查询/撤销`);
+    refresh();
+  } catch(e) { toast(e.message, true); }
+}
+async function setDelays() {
+  try {
+    for (const seg of SEGMENTS) {
+      const delay = parseFloat(document.getElementById(`delay-${seg}`).value);
+      await post('/api/staging/config', {segment: seg, accept_delay: delay});
+    }
+    toast('受理延迟已更新（仅影响之后投递的作业）');
+    refreshStaging();
+  } catch(e) { toast(e.message, true); }
+}
+async function stReset() {
+  await post('/api/reset', {});
+  toast('记录库、暂存作业与样机队列已清空');
+  refresh(); refreshStaging();
+}
+const ST_STATE_PILL = {
+  submitting:  ['提交中', 'bad'],
+  delivered:   ['等待受理', ''],
+  auto_revoking: ['已受理·自动撤销中', ''],
+  accepted:    ['已受理', 'ok'],
+  revoked:     ['受理后已撤销（未出纸）', 'ok'],
+  cancelled:   ['清理完成（已确认不在队列）', 'ok'],
+  delivery_error: ['投递失败', 'bad'],
+};
+function stPill(state) {
+  const [label, cls] = ST_STATE_PILL[state] || [state, ''];
+  return `<span class="pill ${cls}">${escapeHtml(label)}</span>`;
+}
+function renderPrinterMeta(s) {
+  const box = document.getElementById('printerMeta');
+  const parts = SEGMENTS.map(seg => {
+    const p = s.printers[seg];
+    if (!p) return '';
+    return `${seg} 样机 <code>${escapeHtml(p.endpoint)}</code> · 延迟 ${p.accept_delay}s · ` +
+           `待受理 ${p.queue_depth} · 已投递 ${p.delivered} · 出纸 <b>${p.sheets_printed}</b>`;
+  });
+  box.innerHTML = parts.join('<br>');
+}
+function renderTargets(s, keep) {
+  const sel = document.getElementById('stTarget');
+  const targets = stTargetsFromState(s);
+  sel.innerHTML = targets.map(t =>
+    `<option value="${escapeHtml(t.seg+'::'+t.inst)}">${escapeHtml(t.seg)} / ${escapeHtml(t.inst)}</option>`
+  ).join('') || '<option value="">（无完整链样机，请先公告）</option>';
+  if (keep && targets.some(t => (t.seg+'::'+t.inst) === keep)) sel.value = keep;
+}
+async function refreshStaging() {
+  try {
+    const [s, st] = await Promise.all([
+      fetch('/api/state').then(x => x.json()),
+      fetch('/api/staging/state').then(x => x.json()),
+    ]);
+    renderPrinterMeta(st);
+    const prev = document.getElementById('stTarget').value;
+    renderTargets(s, prev);
+
+    // Endpoint pinning view: pinned endpoint vs. what a new submission resolves to.
+    const cur = st.current_endpoints || {};
+    let rows = (st.submissions || []).map(j => {
+      const key = `${j.segment}/${j.instance}`;
+      const nowEp = cur[key]?.endpoint || '（当前链不完整）';
+      const moved = nowEp !== '（当前链不完整）' && nowEp !== j.endpoint;
+      return `<tr>
+        <td><code>${escapeHtml(j.job_id)}</code>${j.duplicate ? ' <span class="pill">重试同份</span>' : ''}</td>
+        <td>${escapeHtml(j.segment)}<br><small class="muted">${escapeHtml(j.instance)}</small></td>
+        <td>${stPill(j.state)}<br><small class="muted">样机状态：${escapeHtml(j.printer_state || '—')}</small></td>
+        <td>钉选 <code>${escapeHtml(j.endpoint)}</code>${moved ? '<br><small class="ttl-low">公告已换址：现解析 '+escapeHtml(nowEp)+'，查询/撤销仍走原样机</small>' : ''}</td>
+        <td><small>${escapeHtml(j.detail || '')}</small></td>
+        <td><button class="danger" onclick="cancelJob('${escapeHtml(j.job_id)}')">取消 / 撤销</button></td>
+      </tr>`;
+    }).join('');
+    document.getElementById('stagingView').innerHTML = `
+      <table>
+        <tr><th>编号</th><th>样机</th><th>状态</th><th>投递端点（钉选）</th><th>说明</th><th>操作</th></tr>
+        ${rows || '<tr><td colspan="6" class="muted">暂无暂存作业。</td></tr>'}
+      </table>`;
+  } catch(e) { /* transient poll error ignored */ }
+}
+async function cancelJob(jobId) {
+  try {
+    const r = await post(`/api/staging/jobs/${encodeURIComponent(jobId)}/cancel`, {});
+    toast(r.detail || '已处理取消请求');
+    refreshStaging();
+  } catch(e) { toast(e.message, true); }
+}
+setInterval(refreshStaging, 1500);
+refreshStaging();
 
 // ---------------- Toast ----------------
 let toastTimer;

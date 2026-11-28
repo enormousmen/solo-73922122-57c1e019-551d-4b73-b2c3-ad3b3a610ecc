@@ -11,4 +11,11 @@ services:
       # Two UDP announcement sources, one per network segment
       - "5354:5354/udp"
       - "5355:5355/udp"
+      # The two staging printers listen on 127.0.0.1 *inside* the container
+      # and are reached over loopback by the gateway itself; they need no
+      # host-published port. To poke at them from the host, run with
+      # PRINTER_HOST=0.0.0.0 and publish "8631:8631" / "8632:8632".
+    environment:
+      STAGING_DELAY_NETA: "3"
+      STAGING_DELAY_NETB: "6"
     restart: unless-stopped

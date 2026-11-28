@@ -13,7 +13,9 @@ import threading
 import time
 
 from .announcer import AnnouncerListener
+from .printer import StagingPrinter
 from .server import build_server
+from .staging import StagingManager
 from .store import RecordStore
 from .web import create_app
 
@@ -28,6 +30,10 @@ def _env_port(name: str, default: int) -> int:
     return int(_env(name, str(default)))
 
 
+def _env_float(name: str, default: float) -> float:
+    return float(_env(name, str(default)))
+
+
 def main() -> None:
     bind_host = _env("BIND_HOST", "0.0.0.0")
     web_port = _env_port("WEB_PORT", 8080)
@@ -36,6 +42,16 @@ def main() -> None:
     ann_ports = {
         "netA": _env_port("ANN_PORT_NETA", 5354),
         "netB": _env_port("ANN_PORT_NETB", 5355),
+    }
+    # Two local paperless staging printers (loopback HTTP inside the box).
+    printer_host = _env("PRINTER_HOST", "127.0.0.1")
+    printer_ports = {
+        "netA": _env_port("STAGING_PORT_NETA", 8631),
+        "netB": _env_port("STAGING_PORT_NETB", 8632),
+    }
+    accept_delays = {
+        "netA": _env_float("STAGING_DELAY_NETA", 3.0),
+        "netB": _env_float("STAGING_DELAY_NETB", 6.0),
     }
 
     store = RecordStore()
@@ -46,10 +62,22 @@ def main() -> None:
     for listener in listeners.values():
         listener.start()
 
+    printers = {
+        seg: StagingPrinter(
+            seg, printer_host, printer_ports[seg], accept_delays[seg]
+        )
+        for seg in SEGMENTS
+    }
+    for printer in printers.values():
+        printer.start()
+
+    staging = StagingManager(store, printers)
+    staging.start()
+
     dns_server = build_server(store, SEGMENTS, bind_host, dns_port)
     dns_server.start_thread()
 
-    app = create_app(store, listeners, bind_host, dns_port)
+    app = create_app(store, listeners, bind_host, dns_port, staging)
 
     stopping = threading.Event()
 
@@ -76,7 +104,8 @@ def main() -> None:
     print(
         "gateway ready: "
         f"web=:{web_port} dns=:{dns_port} "
-        f"announce=:{listeners['netA'].port}(netA)/:{listeners['netB'].port}(netB)",
+        f"announce=:{listeners['netA'].port}(netA)/:{listeners['netB'].port}(netB) "
+        f"staging=:{printers['netA'].port}(netA)/:{printers['netB'].port}(netB)",
         flush=True,
     )
 
@@ -84,6 +113,9 @@ def main() -> None:
         while not stopping.is_set():
             time.sleep(0.5)
     finally:
+        staging.stop()
+        for printer in printers.values():
+            printer.stop()
         dns_server.stop()
         for listener in listeners.values():
             listener.stop()

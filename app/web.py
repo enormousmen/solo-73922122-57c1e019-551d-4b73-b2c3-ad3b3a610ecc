@@ -14,6 +14,7 @@ from dnslib import DNSRecord, QTYPE, RCODE
 from flask import Flask, jsonify, render_template, request
 
 from .announcer import AnnouncerListener
+from .staging import StagingError, StagingManager
 from .store import RecordStore
 
 _ALLOWED_RTYPES = {"PTR", "SRV", "TXT", "A"}
@@ -25,12 +26,14 @@ def create_app(
     listeners: dict[str, AnnouncerListener],
     dns_host: str,
     dns_port: int,
+    staging: StagingManager | None = None,
 ) -> Flask:
     app = Flask(__name__)
     app.config["STORE"] = store
     app.config["LISTENERS"] = listeners
     app.config["DNS_HOST"] = dns_host
     app.config["DNS_PORT"] = dns_port
+    app.config["STAGING"] = staging
 
     def _listener(segment: str) -> AnnouncerListener:
         if segment not in listeners:
@@ -39,11 +42,20 @@ def create_app(
 
     @app.get("/")
     def index() -> str:
+        printer_meta = {}
+        if staging is not None:
+            for seg, printer in staging.printers.items():
+                printer_meta[seg] = {
+                    "host": printer.host,
+                    "port": printer.port,
+                    "accept_delay": printer.queue_snapshot()["accept_delay"],
+                }
         return render_template(
             "index.html",
             segments=list(listeners),
             dns_host=dns_host,
             dns_port=dns_port,
+            printers=printer_meta,
         )
 
     @app.get("/api/state")
@@ -128,7 +140,114 @@ def create_app(
                 listener.records_received = 0
                 listener.parse_errors = 0
                 listener.last_error = None
+        if staging is not None:
+            staging.reset()
         return jsonify({"ok": True})
+
+    # ------------------------------------------------------------------ #
+    # Staging trial submission (paperless queue acceptance test)
+    # ------------------------------------------------------------------ #
+    @app.post("/api/staging/announce-local")
+    def staging_announce_local():
+        """Announce one segment's chain pointing at its local staging printer.
+
+        The four DNS-SD records are sent as four independent UDP datagrams
+        (the same path the per-record buttons use), with the A record
+        resolving to the loopback address that hosts the staging HTTP
+        service and the SRV port set to that printer's real port.
+        """
+        payload = request.get_json(force=True, silent=False)
+        segment = payload.get("segment")
+        try:
+            listener = _listener(segment)
+        except KeyError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if staging is None or segment not in staging.printers:
+            return jsonify({"error": "staging printer not available"}), 400
+        printer = staging.printers[segment]
+        instance = (payload.get("instance") or "").strip()
+        host = (payload.get("host") or "").strip()
+        ttl = int(payload.get("ttl") or 120)
+        txt = payload.get("txt") or [
+            "txtvers=1",
+            "rp=ipp/print",
+            f"ty=Staging trial printer ({segment})",
+            "pdl=application/pdf",
+            "staging=1",
+        ]
+        if not instance or not host:
+            return jsonify({"error": "instance and host required"}), 400
+        if not isinstance(txt, list) or not all(isinstance(c, str) for c in txt):
+            return jsonify({"error": "txt must be a list of strings"}), 400
+        records = [
+            [{"rtype": "PTR", "name": "_ipp._tcp.local", "ttl": ttl,
+              "target": instance}],
+            [{"rtype": "SRV", "name": instance, "ttl": ttl,
+              "srv": {"priority": 0, "weight": 0, "port": printer.port,
+                      "target": host}}],
+            [{"rtype": "TXT", "name": instance, "ttl": ttl, "txt": txt}],
+            [{"rtype": "A", "name": host, "ttl": ttl, "ip": printer.host}],
+        ]
+        total = 0
+        for packet in records:
+            total += listener.send_packet(packet)
+        return jsonify({
+            "ok": True,
+            "segment": segment,
+            "endpoint": f"http://{printer.host}:{printer.port}",
+            "bytes_sent": total,
+            "packets": len(records),
+        })
+
+    @app.get("/api/staging/state")
+    def staging_state():
+        if staging is None:
+            return jsonify({"error": "staging disabled"}), 404
+        return jsonify(staging.snapshot())
+
+    @app.post("/api/staging/jobs")
+    def staging_submit():
+        if staging is None:
+            return jsonify({"error": "staging disabled"}), 404
+        payload = request.get_json(force=True, silent=False)
+        segment = payload.get("segment")
+        instance = (payload.get("instance") or "").strip()
+        job_id = str(payload.get("job_id") or "").strip()
+        document = str(payload.get("document") or "staging trial job")
+        if not segment or not instance or not job_id:
+            return jsonify({"error": "segment, instance and job_id required"}), 400
+        try:
+            return jsonify(staging.submit(segment, instance, job_id, document))
+        except StagingError as exc:
+            status = 409 if "记录链不完整" in str(exc) else 400
+            return jsonify({"error": str(exc)}), status
+
+    @app.post("/api/staging/jobs/<job_id>/cancel")
+    def staging_cancel(job_id: str):
+        if staging is None:
+            return jsonify({"error": "staging disabled"}), 404
+        try:
+            return jsonify(staging.cancel(job_id))
+        except StagingError as exc:
+            return jsonify({"error": str(exc)}), 404
+
+    @app.post("/api/staging/config")
+    def staging_config():
+        if staging is None:
+            return jsonify({"error": "staging disabled"}), 404
+        payload = request.get_json(force=True, silent=False)
+        segment = payload.get("segment")
+        try:
+            delay = float(payload.get("accept_delay"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "accept_delay must be a number"}), 400
+        if delay < 0:
+            return jsonify({"error": "accept_delay must be >= 0"}), 400
+        try:
+            staging.set_accept_delay(segment, delay)
+        except StagingError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(staging.printers[segment].queue_snapshot())
 
     return app
 

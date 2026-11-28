@@ -6,7 +6,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     WEB_PORT=8080 \
     DNS_PORT=5353 \
     ANN_PORT_NETA=5354 \
-    ANN_PORT_NETB=5355
+    ANN_PORT_NETB=5355 \
+    PRINTER_HOST=127.0.0.1 \
+    STAGING_PORT_NETA=8631 \
+    STAGING_PORT_NETB=8632 \
+    STAGING_DELAY_NETA=3 \
+    STAGING_DELAY_NETB=6
 
 WORKDIR /app
 
@@ -15,7 +20,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
-EXPOSE 8080 5353/udp 5354/udp 5355/udp
+EXPOSE 8080 5353/udp 5354/udp 5355/udp 8631/tcp 8632/tcp
 
 HEALTHCHECK --interval=10s --timeout=3s --retries=5 \
   CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/state', timeout=2).status==200 else 1)"
